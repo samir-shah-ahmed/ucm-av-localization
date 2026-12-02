@@ -91,6 +91,60 @@ export function correlate(received: Float32Array, template: Float32Array): Float
   return out
 }
 
+export function listChirpPeaks(
+  received: Float32Array,
+  template: Float32Array,
+  sampleRate: number,
+  minSnr = 6,
+): Detection[] {
+  if (received.length < template.length || sampleRate <= 0) return []
+  const corr = correlate(received, template)
+  const limit = received.length - template.length + 1
+  let bestI = 0
+  let best = 0
+  for (let i = 0; i < limit; i++) {
+    const v = Math.abs(corr[i]!)
+    if (v > best) {
+      best = v
+      bestI = i
+    }
+  }
+  const floor = sidelobeRms(corr, limit, bestI, 32)
+  if (floor < 1e-12) return []
+  const peaks: Detection[] = []
+  for (let i = 1; i < limit - 1; i++) {
+    const v = Math.abs(corr[i]!)
+    if (v < Math.abs(corr[i - 1]!) || v < Math.abs(corr[i + 1]!)) continue
+    const snr = v / floor
+    if (snr < minSnr) continue
+    const index = subsamplePeak(corr, i, limit)
+    const sign = corr[i]! >= 0 ? 1 : -1
+    peaks.push({ index, time: index / sampleRate, snr, peak: sign * v })
+  }
+  peaks.sort((a, b) => a.time - b.time)
+  const kept: Detection[] = []
+  for (const peak of peaks) {
+    if (kept.some((other) => Math.abs(other.index - peak.index) < 24)) {
+      const prev = kept[kept.length - 1]!
+      if (Math.abs(peak.peak) > Math.abs(prev.peak)) kept[kept.length - 1] = peak
+      continue
+    }
+    kept.push(peak)
+  }
+  return kept
+}
+
+function sidelobeRms(corr: Float32Array, limit: number, center: number, guard: number): number {
+  let energy = 0
+  let count = 0
+  for (let i = 0; i < limit; i++) {
+    if (Math.abs(i - center) <= guard) continue
+    energy += corr[i]! * corr[i]!
+    count++
+  }
+  return Math.sqrt(energy / Math.max(count, 1))
+}
+
 export function detectChirp(
   received: Float32Array,
   template: Float32Array,
@@ -110,15 +164,7 @@ export function detectChirp(
     }
   }
   if (best === 0) return null
-  const guard = 32
-  let energy = 0
-  let count = 0
-  for (let i = 0; i < limit; i++) {
-    if (Math.abs(i - bestI) <= guard) continue
-    energy += corr[i]! * corr[i]!
-    count++
-  }
-  const rms = Math.sqrt(energy / Math.max(count, 1))
+  const rms = sidelobeRms(corr, limit, bestI, 32)
   const snr = rms > 1e-12 ? best / rms : 0
   if (snr < minSnr) return null
   const index = subsamplePeak(corr, bestI, limit)

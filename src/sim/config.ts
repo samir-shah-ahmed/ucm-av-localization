@@ -18,6 +18,10 @@ export interface SimConfig {
     multipathExcess: number
     maxRange: number
     aoaSigma: number
+    /** Image-method echoes off extruded footprints. */
+    rayTrace: boolean
+    /** First-arrival, pose gate, robust variance, lidar confirmation. */
+    mitigation: boolean
   }
   radar: {
     enabled: boolean
@@ -47,6 +51,11 @@ export interface SimConfig {
     sigmaV: number
     sigmaW: number
   }
+  /**
+   * Joint cart-and-landmark EKF. Off keeps the known station map.
+   * The demo turns this on; tests that check map-fixed fusion leave it off.
+   */
+  slam: boolean
 }
 
 export function defaultConfig(): SimConfig {
@@ -64,6 +73,8 @@ export function defaultConfig(): SimConfig {
       multipathExcess: 7,
       maxRange: 130,
       aoaSigma: rad(2.2),
+      rayTrace: true,
+      mitigation: true,
     },
     radar: {
       enabled: true,
@@ -93,6 +104,7 @@ export function defaultConfig(): SimConfig {
       sigmaV: 0.05,
       sigmaW: 0.018,
     },
+    slam: false,
   }
 }
 
@@ -110,6 +122,7 @@ export function applyPreset(base: SimConfig, preset: PresetName): SimConfig {
   if (preset === 'all') {
     const fresh = defaultConfig()
     fresh.temperatureC = base.temperatureC
+    fresh.slam = base.slam
     return fresh
   }
   if (preset === 'dead') {

@@ -30,8 +30,9 @@ const LAYERS: MapLayers = {
 
 export default function App() {
   const campus = useMemo(() => loadCampus(), [])
+  const [config, setConfig] = useState<SimConfig>(() => demoConfig())
   const simRef = useRef<Simulator | null>(null)
-  if (!simRef.current) simRef.current = new Simulator(campus)
+  if (!simRef.current) simRef.current = new Simulator(campus, config)
   const sim = simRef.current
 
   const mapRef = useRef<HTMLCanvasElement>(null)
@@ -41,7 +42,6 @@ export default function App() {
   const [mode, setMode] = useState<Mode>('sim')
   const [view, setView] = useState<'2d' | '3d'>('2d')
   const [tool, setTool] = useState<Tool>('pan')
-  const [config, setConfig] = useState<SimConfig>(() => defaultConfig())
   const [layers, setLayers] = useState<MapLayers>(LAYERS)
   const [speed, setSpeed] = useState(1)
   const [heat, setHeat] = useState<Heatmap | null>(null)
@@ -57,6 +57,19 @@ export default function App() {
   modeRef.current = mode
   heatRef.current = heat
   sim.config = config
+
+  useEffect(() => {
+    const canvas = mapRef.current
+    if (!canvas || view !== '2d') return
+    const onWheel = (event: WheelEvent) => {
+      const cam = camRef.current
+      if (!cam) return
+      event.preventDefault()
+      cam.ppm = Math.min(8, Math.max(0.15, cam.ppm * (event.deltaY > 0 ? 0.9 : 1.1)))
+    }
+    canvas.addEventListener('wheel', onWheel, { passive: false })
+    return () => canvas.removeEventListener('wheel', onWheel)
+  }, [view])
 
   useEffect(() => {
     const session = new LiveSession(setLive)
@@ -181,8 +194,7 @@ export default function App() {
       const ctx = map.getContext('2d')
       if (ctx) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-        const pose = sim.ekf.pose()
-        const cov = sim.ekf.positionCov()
+        const pose = sim.estimate()
         const livePose = modeRef.current === 'live' ? liveRef.current?.snapshot.est : null
         drawMap(ctx, rect.width, rect.height, camRef.current, {
           campus,
@@ -193,7 +205,7 @@ export default function App() {
           truth: modeRef.current === 'sim' ? sim.truth : null,
           est:
             modeRef.current === 'sim'
-              ? { x: pose.x, y: pose.y, theta: pose.theta, pxx: cov.xx, pxy: cov.xy, pyy: cov.yy }
+              ? pose
               : livePose
                 ? { x: livePose.x, y: livePose.y, theta: livePose.theta, pxx: livePose.pxx, pxy: livePose.pxy, pyy: livePose.pyy }
                 : null,
@@ -201,6 +213,8 @@ export default function App() {
           trailEst: modeRef.current === 'sim' ? sim.trailEst : [],
           rays: modeRef.current === 'sim' ? sim.rays : [],
           lidar: modeRef.current === 'sim' ? sim.lidarPoints : [],
+          landmarks: modeRef.current === 'sim' ? sim.landmarkViews() : [],
+          sources: modeRef.current === 'sim' ? sim.sources : [],
           circles: rangeCircles(liveRef.current?.snapshot ?? null, modeRef.current),
           heatmap: heatRef.current,
           heatCanvas: heatCanvas.current,
@@ -260,6 +274,7 @@ export default function App() {
       if (at && station) {
         station.x = at.x
         station.y = at.y
+        sim.syncStation(station.id)
       }
       return
     }
@@ -321,6 +336,9 @@ export default function App() {
           <div className="orange"><b>{latest ? latest.posErr.toFixed(2) : '—'} m</b>error now</div>
           <div><b>{rmse.pos.toFixed(2)} m</b>RMSE</div>
           <div className="cyan"><b>{recent.pos.toFixed(2)} m</b>last 20 s</div>
+          {config.slam && latest && (
+            <div className="cyan"><b>{latest.landmarkErr.toFixed(2)} m</b>landmarks</div>
+          )}
           <div><b>{c.toFixed(1)}</b>m/s sound</div>
           <div className="modes">
             <button onClick={() => setSpeed(1)}>1×</button>
@@ -412,11 +430,6 @@ export default function App() {
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
             onPointerLeave={onPointerUp}
-            onWheel={(event) => {
-              if (!camRef.current) return
-              event.preventDefault()
-              camRef.current.ppm *= event.deltaY > 0 ? 0.9 : 1.1
-            }}
           />
         ) : (
           <canvas key="map3d" ref={view3dRef} />
@@ -469,6 +482,7 @@ function SimPanel({
           <span><i className="swatch" style={{ background: '#e25b2a' }} />truth</span>
           <span><i className="swatch" style={{ background: '#3ec6c6' }} />estimate</span>
           <span><i className="swatch" style={{ background: '#e2b340' }} />station</span>
+          <span><i className="swatch" style={{ background: '#9fd0ea' }} />source</span>
           <span><i className="swatch" style={{ background: '#7eb0e0' }} />acoustic</span>
           <span><i className="swatch" style={{ background: '#e27a4a' }} />radar</span>
           <span><i className="swatch" style={{ background: '#b6d36a' }} />lidar</span>
@@ -483,9 +497,24 @@ function SimPanel({
           <button onClick={() => onPreset('lidar')}>Lidar</button>
           <button onClick={() => onPreset('radar')}>Radar</button>
         </div>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={config.slam}
+            onChange={(event) => {
+              const next = { ...config, slam: event.target.checked }
+              setConfig(next)
+              sim.config = next
+              sim.reset(false)
+            }}
+          />
+          EKF-SLAM (cart and landmarks, with cross-covariance)
+        </label>
+        <SlamReadout sim={sim} />
         <p className="note">
-          The filter is an extended Kalman filter on position, heading, speed, gyro bias, and a shared acoustic clock.
-          Turn sensors off to watch the covariance grow.
+          {config.slam
+            ? 'Two stations are surveyed anchors. The others start a few meters off, and a fountain and an HVAC unit are initialized from the first two bearings. The known-map filter keeps running beside this one.'
+            : 'Known-map localization. Station positions are fixed. The state is position, heading, speed, gyro bias, and one acoustic clock.'}
         </p>
       </section>
       <section className="card">
@@ -535,6 +564,23 @@ function SimPanel({
           />
           Ultrasonic band (much shorter range)
         </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={config.acoustic.rayTrace}
+            onChange={(event) => patch({ acoustic: { ...config.acoustic, rayTrace: event.target.checked } })}
+          />
+          Ray-traced echoes (specular, diffuse, ground)
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={config.acoustic.mitigation}
+            onChange={(event) => patch({ acoustic: { ...config.acoustic, mitigation: event.target.checked } })}
+          />
+          Multipath mitigation
+        </label>
+        <MitigationReadout sim={sim} />
         <Slider
           label="Timing noise"
           unit="ms"
@@ -585,8 +631,10 @@ function SimPanel({
           </div>
         ))}
         <p className="note">
-          Buildings block the direct path. A gated update drops multipath outliers. One station cannot fix a point;
-          the heatmap turns red where the geometry is short of a fix.
+          Echoes are traced off the extruded footprints. Purple rays are reflections, labeled LOS, multipath, or
+          NLOS. Mitigation keeps the first arrival, gates it against the pose prior, down-weights leftovers with a
+          Huber cost, drops a station that disagrees with the others, and treats a lidar return in front of a
+          station as a blocked path. The readout compares that filter with one that simply takes the loudest peak.
         </p>
       </section>
       <section className="card">
@@ -722,22 +770,82 @@ function LivePanel({ snap, session }: { snap: LiveSnapshot | null; session: Live
           value={snap.virtualRange}
           onChange={(value) => session.setDigital(snap.digital, value)}
         />
+        <label className="check">
+          <input type="checkbox" checked={snap.mitigation} onChange={(event) => session.setMitigation(event.target.checked)} />
+          First-arrival detection and pose gating
+        </label>
         <div className="row">
           <button className={snap.ranging ? 'on' : ''} onClick={() => session.setRanging(!snap.ranging)}>
             {snap.ranging ? 'Stop ranging' : 'Start ranging'}
           </button>
           <button onClick={() => session.runSelfTest()}>Self-test matched filter</button>
+          <button onClick={() => session.saveLastCapture()}>Save last chirp</button>
         </div>
+        <label className="note">
+          Replay a saved WAV
+          <input
+            type="file"
+            accept="audio/wav"
+            onChange={(event) => {
+              const file = event.target.files?.[0]
+              if (file) void session.replayFile(file)
+            }}
+          />
+        </label>
         {snap.selfTest && <p className="note">{snap.selfTest}</p>}
         {snap.ranges.length === 0 && <p className="note">No ranges yet.</p>}
         {snap.ranges.map((range) => (
           <p className="note" key={range.id}>
-            {range.rangeM.toFixed(2)} m · {range.method} · SNR {range.snr.toFixed(1)} · station {range.stationId}
+            {range.rangeM.toFixed(2)} m · {range.method} · SNR {range.snr.toFixed(1)} · {range.accepted ? 'kept' : 'gated out'}
           </p>
         ))}
         <p className="note">Peers: {snap.peers.map((peer) => `${peer.name} (${peer.role})`).join(', ') || 'none yet'}</p>
       </section>
     </>
+  )
+}
+
+function SlamReadout({ sim }: { sim: Simulator }) {
+  const report = sim.slamReport()
+  if (!report) return null
+  const marks = sim.landmarkViews().filter((mark) => !mark.surveyed)
+  return (
+    <div className="note">
+      <p>
+        Cart RMSE <strong>{report.cartRmse.toFixed(2)} m</strong>. Known-map RMSE{' '}
+        <strong>{report.mapRmse.toFixed(2)} m</strong>. Landmark RMSE <strong>{report.landmarkRmse.toFixed(2)} m</strong>.
+        NEES median <strong>{report.nees.toFixed(2)}</strong> (about 2 when the position covariance is honest).
+      </p>
+      {marks.length > 0 && (
+        <p>
+          {marks
+            .map((mark) =>
+              mark.updates === 0
+                ? `${mark.name} still at its prior`
+                : `${mark.name} ${Math.hypot(mark.x - mark.truthX, mark.y - mark.truthY).toFixed(1)} m`,
+            )
+            .join(' · ')}
+        </p>
+      )}
+    </div>
+  )
+}
+
+function MitigationReadout({ sim }: { sim: Simulator }) {
+  const report = sim.acousticReport()
+  const decided = report.tp + report.fp + report.tn + report.fn
+  const rejectRate = decided > 0 ? ((report.tp + report.fp) / decided) * 100 : 0
+  return (
+    <div className="note">
+      <p>
+        With mitigation: <strong>{report.mitRmse.toFixed(2)} m</strong> RMSE. Loudest-peak only:{' '}
+        <strong>{report.bareRmse.toFixed(2)} m</strong> RMSE.
+      </p>
+      <p>
+        Rejected arrivals: {report.tp} true outliers, {report.fp} good LOS paths ({rejectRate.toFixed(0)}% of
+        decisions). Kept {report.fn} echoes and {report.tn} direct paths.
+      </p>
+    </div>
   )
 }
 
@@ -767,6 +875,12 @@ function Slider({
       <input type="range" min={min} max={max} step={step} value={value} onChange={(event) => onChange(Number(event.target.value))} />
     </label>
   )
+}
+
+function demoConfig(): SimConfig {
+  const cfg = defaultConfig()
+  cfg.slam = true
+  return cfg
 }
 
 function routeLength(campus: Campus): number {

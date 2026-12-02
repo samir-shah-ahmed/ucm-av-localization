@@ -4,7 +4,9 @@ import { CB, headingMeas, rangeMeas, TH, X, Y } from '../fusion/meas.ts'
 import { mulberry32 } from '../math/rng.ts'
 import { wrapPi } from '../math/angles.ts'
 import { OffsetFilter, type NtpSample } from './clock.ts'
-import { detectDelayedChirp, synthesizeChirp, vehicleChirp, type ChirpSpec } from './chirp.ts'
+import { detectDelayedChirp, listChirpPeaks, synthesizeChirp, vehicleChirp, type ChirpSpec, type Detection } from './chirp.ts'
+import { innovationGate, pickFirstArrival, predictedRange } from '../sensors/mitigate.ts'
+import { decodeWav, downloadBlob, encodeWav, type WavMeta } from './wav.ts'
 
 export type DeviceRole = 'vehicle' | 'station'
 
@@ -23,6 +25,7 @@ export interface RangeReading {
   method: 'digital' | 'oneway' | 'twr'
   snr: number
   t: number
+  accepted: boolean
 }
 
 export interface LiveSnapshot {
@@ -41,6 +44,7 @@ export interface LiveSnapshot {
   digital: boolean
   virtualRange: number
   ranging: boolean
+  mitigation: boolean
   place: { x: number; y: number } | null
 }
 
@@ -64,6 +68,10 @@ export class LiveSession {
   private yawRate = 0
   private accel = 0
   private heading: number | null = null
+  private roll = new Float32Array(96000)
+  private rollCount = 0
+  private rollT0 = 0
+  private lastCapture: { samples: Float32Array; sampleRate: number; spec: ChirpSpec } | null = null
   private readonly onMotion: (ev: DeviceMotionEvent) => void
   private readonly onOrient: (ev: DeviceOrientationEvent) => void
   private readonly emit: (snap: LiveSnapshot) => void
@@ -86,6 +94,7 @@ export class LiveSession {
       digital: true,
       virtualRange: 12,
       ranging: false,
+      mitigation: true,
       place: null,
     }
     this.onMotion = (ev) => {
@@ -201,6 +210,7 @@ export class LiveSession {
       })
       const source = ctx.createMediaStreamSource(stream)
       const node = new AudioWorkletNode(ctx, 'capture-processor')
+      node.port.onmessage = (event: MessageEvent<Float32Array>) => this.pushAudio(event.data)
       source.connect(node)
       this.audioCtx = ctx
       this.snapshot = { ...this.snapshot, audio: 'live', audioError: null }
@@ -232,6 +242,48 @@ export class LiveSession {
       tTxServer,
       digital: false,
     })
+  }
+
+  setMitigation(on: boolean): void {
+    this.snapshot = { ...this.snapshot, mitigation: on }
+    this.publish()
+  }
+
+  saveLastCapture(): void {
+    if (!this.lastCapture) {
+      this.snapshot = { ...this.snapshot, selfTest: 'No chirp has been captured yet.' }
+      this.publish()
+      return
+    }
+    const { samples, sampleRate, spec } = this.lastCapture
+    const meta: WavMeta = {
+      sampleRate,
+      role: this.snapshot.role,
+      note: 'Bobcat Fix chirp capture',
+      chirpId: spec.id,
+      f0: spec.f0,
+      f1: spec.f1,
+      duration: spec.duration,
+      savedAt: new Date().toISOString(),
+    }
+    const stamp = meta.savedAt.replace(/[:.]/g, '-')
+    downloadBlob(encodeWav(samples, sampleRate), `chirp-${stamp}.wav`)
+    downloadBlob(new Blob([JSON.stringify(meta, null, 2)], { type: 'application/json' }), `chirp-${stamp}.json`)
+  }
+
+  async replayFile(file: File): Promise<void> {
+    const decoded = decodeWav(await file.arrayBuffer())
+    const spec = vehicleChirp(decoded.sampleRate, false)
+    const peaks = listChirpPeaks(decoded.samples, synthesizeChirp(spec), decoded.sampleRate, 4)
+    const chosen = this.pickPeak(peaks)
+    const c = speedOfSound(20)
+    this.snapshot = {
+      ...this.snapshot,
+      selfTest: chosen
+        ? `Replay peak at ${(chosen.time * c).toFixed(2)} m, SNR ${chosen.snr.toFixed(1)}, ${this.snapshot.mitigation ? 'first arrival' : 'loudest peak'}`
+        : 'Replay found no chirp peak.',
+    }
+    this.publish()
   }
 
   setRanging(on: boolean): void {
@@ -346,6 +398,7 @@ export class LiveSession {
     }
     if (msg.t === 'chirp' && msg.from !== this.snapshot.selfId) {
       if (msg.digital) this.answerDigital(msg)
+      else this.answerLive(msg)
       return
     }
     if (msg.t === 'range') {
@@ -359,9 +412,15 @@ export class LiveSession {
     if (!spec || !Number.isFinite(delay)) return
     const det = detectDelayedChirp(spec, delay, { noise: 0.03 })
     if (!det) return
+    const chosen = this.snapshot.mitigation ? det : det
     const c = speedOfSound(20)
-    const rangeM = c * det.time
+    const rangeM = c * chosen.time
     const stationId = this.snapshot.selfId ?? 'local'
+    this.lastCapture = {
+      samples: synthesizeChirp(spec),
+      sampleRate: spec.sampleRate,
+      spec,
+    }
     this.send({
       t: 'range',
       id: `r${Date.now()}`,
@@ -382,11 +441,13 @@ export class LiveSession {
       method: (msg.method as RangeReading['method']) ?? 'digital',
       snr: Number(msg.snr) || 0,
       t: performance.now() / 1000,
+      accepted: true,
     }
     if (!Number.isFinite(reading.rangeM)) return
+    reading.accepted = this.gateRange(reading.stationId, reading.rangeM)
     this.ranges = [reading, ...this.ranges].slice(0, 8)
     this.snapshot = { ...this.snapshot, ranges: this.ranges }
-    this.fuseRange(reading)
+    if (reading.accepted) this.fuseRange(reading)
     this.publish()
   }
 
@@ -454,6 +515,71 @@ export class LiveSession {
 
   private publish(): void {
     this.emit(this.snapshot)
+  }
+
+  private pushAudio(chunk: Float32Array): void {
+    if (this.rollCount === 0) this.rollT0 = performance.now() / 1000
+    for (let i = 0; i < chunk.length; i++) {
+      this.roll[this.rollCount % this.roll.length] = chunk[i]!
+      this.rollCount++
+    }
+  }
+
+  private answerLive(msg: Record<string, unknown>): void {
+    const spec = msg.spec as ChirpSpec
+    const tTx = Number(msg.tTxServer)
+    const sampleRate = this.audioCtx?.sampleRate ?? spec?.sampleRate ?? 48000
+    window.setTimeout(() => {
+      if (!spec) return
+      const taken = this.copyRecent(sampleRate, 0.75)
+      this.lastCapture = { samples: taken.samples, sampleRate, spec }
+      const peaks = listChirpPeaks(taken.samples, synthesizeChirp({ ...spec, sampleRate }), sampleRate, 4)
+      const chosen = this.pickPeak(peaks)
+      if (!chosen) return
+      const tRx = taken.t0 + chosen.time + (this.snapshot.clock?.offset ?? 0)
+      const rangeM = speedOfSound(20) * (tRx - tTx)
+      const stationId = this.snapshot.selfId ?? 'local'
+      this.send({ t: 'range', id: `r${Date.now()}`, stationId, rangeM, method: 'oneway', snr: chosen.snr, at: this.serverNow() })
+      this.noteRange({ stationId, rangeM, method: 'oneway', snr: chosen.snr, id: `live-${Date.now()}` })
+    }, 300)
+  }
+
+  private copyRecent(sampleRate: number, seconds: number): { samples: Float32Array; t0: number } {
+    const n = Math.min(this.roll.length, Math.round(seconds * sampleRate), this.rollCount)
+    const samples = new Float32Array(Math.max(n, 1))
+    const start = this.rollCount - n
+    for (let i = 0; i < n; i++) samples[i] = this.roll[(start + i) % this.roll.length]!
+    const t0 = (this.rollT0 || performance.now() / 1000) + start / sampleRate
+    return { samples, t0 }
+  }
+
+  private pickPeak(peaks: Detection[]): Detection | null {
+    if (peaks.length === 0) return null
+    if (!this.snapshot.mitigation) {
+      return peaks.reduce((best, peak) => (Math.abs(peak.peak) > Math.abs(best.peak) ? peak : best))
+    }
+    const first = pickFirstArrival(
+      peaks.map((peak) => ({
+        range: peak.time,
+        amplitude: Math.abs(peak.peak),
+        angle: 0,
+        kind: 'direct' as const,
+        points: [],
+        order: 0,
+      })),
+    )
+    return peaks.find((peak) => peak.time === first?.range) ?? peaks[0]!
+  }
+
+  private gateRange(stationId: string, rangeM: number): boolean {
+    if (!this.snapshot.mitigation || !this.ekf || !(rangeM > 0) || rangeM > 80) return rangeM > 0 && rangeM < 80
+    const station =
+      this.snapshot.peers.find((peer) => peer.id === stationId) ??
+      (this.snapshot.selfId === stationId ? this.snapshot.place : null)
+    if (!station || station.x == null || station.y == null) return true
+    const cov = this.ekf.positionCov()
+    const prior = predictedRange(this.ekf.x[X]!, this.ekf.x[Y]!, station.x, station.y, cov.xx, cov.xy, cov.yy)
+    return innovationGate(rangeM, prior.range + this.ekf.x[CB]!, prior.variance).accept
   }
 }
 

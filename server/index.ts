@@ -78,8 +78,8 @@ if (prod) {
     configFile: join(root, 'vite.config.ts'),
     server: {
       middlewareMode: true,
-      // The laptop page is HTTP. Attach Vite's socket there so the dev client connects.
-      hmr: { server: httpServer },
+      // Vite's HMR socket fights the signaling server on this port and reload-loops the page.
+      hmr: false,
     },
     appType: 'spa',
   })

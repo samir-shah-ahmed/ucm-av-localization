@@ -4,6 +4,8 @@ A browser bench for multi-sensor localization of a campus golf cart at the Unive
 
 The idea follows Abualsaud and Gerstoft, “Quaternion-Based Acoustic SLAM for 3D Drone Localization and Source Mapping,” *IEEE Open Journal of Signal Processing*, 2026, [doi:10.1109/OJSP.2026.3689806](https://doi.org/10.1109/OJSP.2026.3689806). That paper fuses acoustic angle-of-arrival and time-difference-of-arrival with an IMU, and it represents orientation with quaternions because a drone moves in 3D. This bench keeps the same acoustic measurements and adds radar, lidar, and wheel odometry, but the cart stays on the ground, so the filter is an extended Kalman filter on the plane. Heading is one angle, not a quaternion. A quaternion attitude state is the right next step if a roof array’s tilt has to be estimated.
 
+The default run is EKF-SLAM: the cart pose and the landmark positions are one state, with the cross-covariance kept. Uncheck **EKF-SLAM** to fall back to known-map localization, where every station coordinate is fixed.
+
 The map is the real campus. Building footprints, roads, paths, parking lots, and water come from OpenStreetMap and are stored in `data/ucm-campus.geojson`, so the app runs offline. The campus extent is OSM way [170555864](https://www.openstreetmap.org/way/170555864) (University of California, Merced), padded by about 80 m. Coordinates are projected to a local east-north frame in meters, origin 37.366° N, 120.424° W.
 
 **Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, [ODbL](https://opendatacommons.org/licenses/odbl/).**
@@ -38,7 +40,19 @@ flowchart LR
 
 Sensor models, the filter, chirp math, and drawing are separate modules under `src/sensors`, `src/fusion`, `src/live`, and `src/viz`. The campus graph and the default drive loop live in `src/world`.
 
-The state is position, heading, speed, gyro bias, and one acoustic clock bias in meters. Wheel speed and yaw rate are the prediction inputs. Acoustic ranges are either time-difference-of-arrival (the vehicle clock cancels) or one-way time-of-arrival (the clock bias is estimated). Angle-of-arrival, radar range and Doppler, and lidar hits on building corners are further updates. Buildings occlude sound and stop lidar rays. Updates whose Mahalanobis distance is past a gate are dropped, which is how multipath is rejected. A heatmap shows the position Cramér–Rao bound for the current station layout. Where the geometry cannot fix a point, the cell stays red.
+The vehicle block is position, heading, speed, gyro bias, and one acoustic clock bias in meters. Wheel speed and yaw rate are the prediction inputs. Acoustic ranges are either time-difference-of-arrival (the vehicle clock cancels) or one-way time-of-arrival (the clock bias is estimated). Angle-of-arrival, radar range and Doppler, and lidar hits on building corners are further updates. Buildings occlude sound and stop lidar rays. Updates whose Mahalanobis distance is past a gate are dropped, which is how multipath is rejected. A heatmap shows the position Cramér–Rao bound for the current station layout. Where the geometry cannot fix a point, the cell stays red.
+
+## EKF-SLAM
+
+With **EKF-SLAM** on, each landmark adds `[lx, ly]` to the state. Landmarks do not move, so the motion model updates the vehicle block and carries the vehicle–landmark cross-covariance with it (`P_vl ← F P_vl`). A range residual pulls the cart and the landmark in opposite directions. A bearing residual does the same for the direction perpendicular to the ray. The filter is the Joseph form, so the whole covariance, including that cross term, stays symmetric.
+
+The gauge is fixed in two ways. The first two stations (Kolligian and the next building on the loop) are surveyed anchors: they are initialized within about 0.2 m and given a 0.25 m prior. The cart itself starts with a GPS-like prior, about 1.5 m. Every other station starts about 4 m away from its true pole, with a 3.5 m prior, which is the “we taped it down roughly” case.
+
+Two stationary sources are not on the map: a fountain and an HVAC unit. The first time the cart hears one, the filter stores the bearing and the pose and does not yet add a landmark (a delayed, inverse-depth style hold). A second bearing from at least 3 m of baseline triangulates the source and inserts it at 6 m of uncertainty. Later bearings associate by Mahalanobis distance and are gated. After the source is in the state, a coarse range update tightens it. A source that fails the gate is not matched to a different source.
+
+Specular wall echoes are optional measurements on the station that produced them, not new free landmarks. The wall is known from the footprint, so the image of the station is a Householder reflection of the station state. The range along that image is a weak, gated update. Gold crosses on the map are true landmark positions. The ellipse around a station or a source is the 2-sigma estimate and should shrink onto the cross. Unheard sources stay as open diamonds until the second bearing.
+
+The side panel reports cart RMSE, the known-map filter’s RMSE on the same drive, mean landmark error, and the median cart-position NEES. A consistent 2D position estimate has NEES near 2; the median is used because a single rejected-then-reacquired fix spikes the average. The error trace plots the cart (orange), the landmarks (gold), and the known-map filter (blue-gray).
 
 ## Run it on Windows
 
@@ -49,6 +63,8 @@ npm install
 npm test
 npm run dev
 ```
+
+`npm run dev` starts Node with `--experimental-strip-types`, so Node 22.16 can run the TypeScript server. Node 22.18 and newer strip types by default; the flag is still accepted.
 
 `npm run dev` prints URLs. On the laptop, open the simulation at [http://127.0.0.1:8091](http://127.0.0.1:8091). That address is a secure context, so the browser will allow a microphone later, and it does not need the certificate.
 
@@ -100,18 +116,33 @@ Clock sync is an NTP exchange over the socket: each device estimates the offset 
 
 **A single station measures range only.** The map draws that as a circle. Range does not decide which direction the cart is in. A second station, or motion fused over time, is what makes a track. The phone’s accelerometer is a poor odometer; the live estimate is a ranging bench, not a navigator.
 
+## Multipath
+
+Echoes are ray-traced, in the spirit of Jansen and Steckel, SonoTraceLab (arXiv 2403.06847). Each building footprint is extruded with its OSM `height` or `building:levels` (3.2 m per storey, otherwise 10 m, 8 m for dorms). A chirp produces the direct path when the 3D segment clears those walls, plus specular image-source reflections, a ground bounce, and a diffuse scatter when the direct path is blocked. Amplitude falls with spherical spreading, air absorption at the selected band, and a reflection loss. The plain detector keeps the loudest peak, which can be an echo. Mitigation, the default, keeps the first arrival that is still a real lobe, gates it against the pose prior (chi-square on the predicted range), inflates the variance with a Huber weight, drops a station that disagrees with the others, and treats a lidar or radar return in front of the station as a blocked path. The side panel reports RMSE with mitigation and with the loudest-peak detector, and it counts true and false rejections. Purple rays are echoes, labeled LOS, multipath, or NLOS.
+
+The same first-arrival rule and pose gate run on live chirps. **Save last chirp** downloads a WAV and a JSON sidecar. **Replay a saved WAV** runs that capture back through the detector. On the laptop, open `http://127.0.0.1:8091` (localhost is a secure context, so the microphone works without the certificate). The page asks for the microphone with echo cancellation, noise suppression, and automatic gain all off. On Windows, also turn off spatial sound and the "audio enhancements" checkbox for that device, or the chirp is filtered before the page sees it.
+
+### A short outdoor check
+
+Take a phone and the laptop. Measure the spacing with a tape and write it down.
+
+1. Open space, away from walls. Laptop is the ground station (marked on the map), phone is the vehicle. Digital loopback off, mitigation on. Play chirps. The kept range should sit near the tape distance. Save the WAV.
+2. Same spacing, phone aimed so the path skims a building wall. A loud echo often arrives after the direct path. With mitigation on, the first arrival should stay near the tape distance and a late peak should be gated out. Turn mitigation off and the loud echo can pull the range long.
+3. Step behind the building so the direct path is blocked. The page should label the geometry NLOS in simulation; outdoors you should see the detector either reject the late echo or report a longer path. Save that WAV too.
+4. Replay both files at the desk with **Replay a saved WAV** and confirm the same peaks.
+
 ## Tests
 
 ```powershell
 npm test
 ```
 
-The suite covers the filter (analytic Jacobians against finite differences, a three-station fix, outlier rejection, clock-bias estimation), chirp detection, the two-way range formula, NTP, road-face tracing, the local meter projection, the OSM campus (named buildings, stations outside footprints, occlusion, fused error falling), and a real WebSocket loopback between two clients.
+The suite covers the filter (analytic Jacobians against finite differences, a three-station fix, outlier rejection, clock-bias estimation), EKF-SLAM (a synthetic loop where a roughly placed station converges, cart NEES, cross-covariance, delayed source initialization, and a short campus drive), chirp detection, the two-way range formula, NTP, road-face tracing, the local meter projection, the OSM campus (named buildings, stations outside footprints, occlusion, fused error falling), and a real WebSocket loopback between two clients.
 
 ## Limitations
 
 - Footprints and centerlines are OpenStreetMap, not a survey. Do not use them as a safety map.
-- Acoustics are 2D. A roof array would clear its own roof; stations here sit outside the footprint, and any building across the line of sight blocks the ray. Diffraction and a real room impulse response are not modeled. Multipath is an occasional extra delay.
+- The ray tracer is 2.5D: vertical walls, a flat ground, and at most two specular bounces, plus one diffuse scatter. It is not a full wave solver. A roof array can clear a short building; a tall one still blocks.
 - Ultrasonic mode only shortens the range and raises absorption. Laptop speakers are weak above about 8 kHz, and phone speakers roll off too.
 - Radar and lidar are simulated against the map. Nothing in live mode talks to a radar or a lidar.
 - The phone’s motion axes depend on how it is mounted. The bench assumes the phone is flat, screen up, top of the phone toward the front of the cart. Indoor compass headings are often wrong; the compass update is low weight.

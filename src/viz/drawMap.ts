@@ -1,6 +1,6 @@
 import { covEllipse } from '../math/linalg.ts'
 import type { Heatmap } from '../sim/gdop.ts'
-import type { SimRay } from '../sim/simulator.ts'
+import type { LandmarkDraw, SimRay } from '../sim/simulator.ts'
 import { majorLabel, type Building, type Campus, type Station } from '../world/campus.ts'
 import type { Vec2 } from '../world/geom.ts'
 import { worldToScreen, type Camera } from './project.ts'
@@ -28,6 +28,8 @@ export interface MapModel {
   trailEst: Vec2[]
   rays: SimRay[]
   lidar: Vec2[]
+  landmarks: LandmarkDraw[]
+  sources: { id: string; name: string; x: number; y: number }[]
   circles: { x: number; y: number; r: number }[]
   heatmap: Heatmap | null
   heatCanvas: HTMLCanvasElement | null
@@ -40,6 +42,7 @@ const RAY_COLOR: Record<SimRay['kind'], string> = {
   aoa: 'rgba(226, 179, 64, 0.9)',
   radar: 'rgba(226, 122, 74, 0.8)',
   lidar: 'rgba(182, 211, 106, 0.35)',
+  echo: 'rgba(214, 128, 214, 0.9)',
 }
 
 export function drawMap(ctx: CanvasRenderingContext2D, width: number, height: number, cam: Camera, model: MapModel): void {
@@ -141,14 +144,26 @@ export function drawMap(ctx: CanvasRenderingContext2D, width: number, height: nu
 
   if (model.layers.rays) {
     for (const ray of model.rays) {
-      const a = worldToScreen(cam, width, height, { x: ray.x0, y: ray.y0 })
-      const b = worldToScreen(cam, width, height, { x: ray.x1, y: ray.y1 })
-      ctx.strokeStyle = ray.accepted ? RAY_COLOR[ray.kind] : 'rgba(224, 96, 96, 0.7)'
-      ctx.lineWidth = ray.kind === 'lidar' ? 1 : 1.4
+      ctx.strokeStyle = ray.accepted ? RAY_COLOR[ray.kind] : 'rgba(224, 96, 96, 0.75)'
+      ctx.lineWidth = ray.kind === 'lidar' ? 1 : ray.kind === 'echo' ? 1.6 : 1.4
+      ctx.setLineDash(ray.kind === 'echo' ? [4, 3] : [])
       ctx.beginPath()
-      ctx.moveTo(a.x, a.y)
-      ctx.lineTo(b.x, b.y)
+      const pts = ray.points && ray.points.length > 1 ? ray.points : [{ x: ray.x0, y: ray.y0 }, { x: ray.x1, y: ray.y1 }]
+      const first = worldToScreen(cam, width, height, pts[0]!)
+      ctx.moveTo(first.x, first.y)
+      for (let i = 1; i < pts.length; i++) {
+        const p = worldToScreen(cam, width, height, pts[i]!)
+        ctx.lineTo(p.x, p.y)
+      }
       ctx.stroke()
+      ctx.setLineDash([])
+      if (ray.label && ray.label !== 'LOS' && cam.ppm > 0.4 && cam.ppm < 2.2) {
+        const mid = pts[Math.floor(pts.length / 2)]!
+        const s = worldToScreen(cam, width, height, mid)
+        ctx.font = '10px "IBM Plex Sans", sans-serif'
+        ctx.fillStyle = ray.accepted ? '#f3ead6' : '#e07a7a'
+        ctx.fillText(ray.label, s.x + 4, s.y - 4)
+      }
     }
   }
 
@@ -179,6 +194,8 @@ export function drawMap(ctx: CanvasRenderingContext2D, width: number, height: nu
     ctx.stroke()
     ctx.restore()
   }
+
+  drawLandmarks(ctx, width, height, cam, model)
 
   if (model.truth) drawCart(ctx, width, height, cam, model.truth, '#e25b2a', 'truth')
   if (model.est) drawCart(ctx, width, height, cam, model.est, '#3ec6c6', 'est')
@@ -258,6 +275,53 @@ function strokeTrail(ctx: CanvasRenderingContext2D, width: number, height: numbe
   ctx.strokeStyle = color
   ctx.lineWidth = 1.6
   strokeLine(ctx, width, height, cam, pts)
+}
+
+function drawLandmarks(ctx: CanvasRenderingContext2D, width: number, height: number, cam: Camera, model: MapModel): void {
+  const estimated = new Set(model.landmarks.map((mark) => mark.id))
+  for (const source of model.sources) {
+    if (estimated.has(source.id)) continue
+    const s = worldToScreen(cam, width, height, source)
+    ctx.save()
+    ctx.translate(s.x, s.y)
+    ctx.rotate(Math.PI / 4)
+    ctx.strokeStyle = '#9fd0ea'
+    ctx.lineWidth = 1.4
+    ctx.strokeRect(-4, -4, 8, 8)
+    ctx.restore()
+    if (cam.ppm > 0.35) {
+      ctx.font = '11px "IBM Plex Sans", sans-serif'
+      ctx.fillStyle = '#d7eef8'
+      ctx.fillText(source.name, s.x + 8, s.y - 6)
+    }
+  }
+  for (const mark of model.landmarks) {
+    const truth = worldToScreen(cam, width, height, { x: mark.truthX, y: mark.truthY })
+    ctx.strokeStyle = mark.kind === 'source' ? '#9fd0ea' : '#fff6df'
+    ctx.lineWidth = 1.4
+    ctx.beginPath()
+    ctx.moveTo(truth.x - 5, truth.y - 5)
+    ctx.lineTo(truth.x + 5, truth.y + 5)
+    ctx.moveTo(truth.x - 5, truth.y + 5)
+    ctx.lineTo(truth.x + 5, truth.y - 5)
+    ctx.stroke()
+    const e = covEllipse(mark.xx, mark.xy, mark.yy, 2)
+    const s = worldToScreen(cam, width, height, mark)
+    const color = mark.kind === 'source' ? 'rgba(126, 196, 232, 0.95)' : mark.surveyed ? 'rgba(243, 234, 214, 0.8)' : 'rgba(226, 179, 64, 0.95)'
+    ctx.save()
+    ctx.translate(s.x, s.y)
+    ctx.rotate(-e.angle)
+    ctx.beginPath()
+    ctx.ellipse(0, 0, Math.max(2, e.rx * cam.ppm), Math.max(2, e.ry * cam.ppm), 0, 0, Math.PI * 2)
+    ctx.strokeStyle = color
+    ctx.lineWidth = 1.35
+    ctx.stroke()
+    ctx.restore()
+    ctx.fillStyle = color
+    ctx.beginPath()
+    ctx.arc(s.x, s.y, 2.5, 0, Math.PI * 2)
+    ctx.fill()
+  }
 }
 
 function drawLabels(ctx: CanvasRenderingContext2D, width: number, height: number, cam: Camera, buildings: Building[]): void {

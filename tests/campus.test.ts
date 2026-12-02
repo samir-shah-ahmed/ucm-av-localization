@@ -56,5 +56,8 @@ describe('UC Merced snapshot', () => {
     for (let i = 0; i < 400; i++) dead.step(0.05)
     const deadLate = dead.history.slice(-40).reduce((s, row) => s + row.posErr, 0) / 40
     expect(deadLate).toBeGreaterThan(late)
+    const report = sim.acousticReport()
+    expect(report.mitRmse).toBeLessThan(report.bareRmse + 0.05)
+    expect(report.tp + report.fn + report.tn + report.fp).toBeGreaterThan(0)
   })
 })

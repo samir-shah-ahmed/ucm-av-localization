@@ -12,6 +12,7 @@ import {
   type Polygon,
   type Vec2,
 } from './geom.ts'
+import { buildingHeightM } from '../sensors/rays.ts'
 import { chooseLoop, roadTour, traceFaces } from './route.ts'
 
 export const OSM_CREDIT = '© OpenStreetMap contributors'
@@ -21,6 +22,8 @@ export interface Building extends Polygon {
   area: number
   centroid: Vec2
   bbox: { minX: number; minY: number; maxX: number; maxY: number }
+  /** Extruded height in meters, from OSM height or building:levels. */
+  heightM: number
 }
 
 export interface RoadLine {
@@ -74,6 +77,8 @@ interface SnapFeature {
     service?: string
     building?: string
     area?: string
+    height?: string
+    'building:levels'?: string
   }
   geometry: { type: string; coordinates: unknown }
 }
@@ -144,7 +149,19 @@ function buildCampus(): Campus {
         continue
       }
       if (layer === 'building') {
-        buildings.push(makeBuilding(id, name, outer, holes))
+        buildings.push(
+          makeBuilding(
+            id,
+            name,
+            outer,
+            holes,
+            buildingHeightM({
+              height: feature.properties.height,
+              levels: feature.properties['building:levels'],
+              kind: feature.properties.building,
+            }),
+          ),
+        )
         continue
       }
       if (layer === 'parking') {
@@ -233,7 +250,7 @@ function asRing(coords: number[][]): Vec2[] {
   return pts
 }
 
-function makeBuilding(id: string, name: string | null, pts: Vec2[], holes: Vec2[][]): Building {
+function makeBuilding(id: string, name: string | null, pts: Vec2[], holes: Vec2[][], heightM: number): Building {
   let minX = Infinity
   let minY = Infinity
   let maxX = -Infinity
@@ -252,6 +269,7 @@ function makeBuilding(id: string, name: string | null, pts: Vec2[], holes: Vec2[
     area: polygonArea(pts),
     centroid: polygonCentroid(pts),
     bbox: { minX, minY, maxX, maxY },
+    heightM,
   }
 }
 

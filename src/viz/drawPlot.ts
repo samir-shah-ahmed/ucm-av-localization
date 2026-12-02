@@ -28,22 +28,31 @@ export function drawPlot(ctx: CanvasRenderingContext2D, width: number, height: n
   const t0 = samples[0]!.t
   const t1 = samples[samples.length - 1]!.t
   const span = Math.max(0.5, t1 - t0)
+  const slam = samples.some((s) => s.slam)
   let maxE = 0.5
-  for (const s of samples) maxE = Math.max(maxE, s.posErr)
+  for (const s of samples) {
+    maxE = Math.max(maxE, s.posErr)
+    if (slam) maxE = Math.max(maxE, s.landmarkErr, s.mapErr)
+  }
   maxE = niceCeil(maxE)
   const xOf = (t: number) => padL + ((t - t0) / span) * plotW
   const yOf = (e: number) => padT + (1 - e / maxE) * plotH
+  const stroke = (pick: (s: Sample) => number, color: string, widthPx: number) => {
+    ctx.strokeStyle = color
+    ctx.lineWidth = widthPx
+    ctx.beginPath()
+    samples.forEach((s, i) => {
+      const x = xOf(s.t)
+      const y = yOf(pick(s))
+      if (i === 0) ctx.moveTo(x, y)
+      else ctx.lineTo(x, y)
+    })
+    ctx.stroke()
+  }
 
-  ctx.strokeStyle = '#e25b2a'
-  ctx.lineWidth = 1.6
-  ctx.beginPath()
-  samples.forEach((s, i) => {
-    const x = xOf(s.t)
-    const y = yOf(s.posErr)
-    if (i === 0) ctx.moveTo(x, y)
-    else ctx.lineTo(x, y)
-  })
-  ctx.stroke()
+  if (slam) stroke((s) => s.mapErr, 'rgba(167, 196, 214, 0.85)', 1.2)
+  stroke((s) => s.posErr, '#e25b2a', 1.6)
+  if (slam) stroke((s) => s.landmarkErr, '#e2b340', 1.5)
 
   ctx.fillStyle = '#a39886'
   ctx.font = '11px "IBM Plex Mono", ui-monospace, monospace'
@@ -51,7 +60,13 @@ export function drawPlot(ctx: CanvasRenderingContext2D, width: number, height: n
   ctx.fillText('0', 18, padT + plotH)
   ctx.fillText(`${span.toFixed(0)} s`, width - padR - 28, height - 6)
   ctx.fillStyle = '#e25b2a'
-  ctx.fillText('position error', padL, height - 6)
+  ctx.fillText(slam ? 'cart' : 'position error', padL, height - 6)
+  if (slam) {
+    ctx.fillStyle = '#e2b340'
+    ctx.fillText('landmarks', padL + 36, height - 6)
+    ctx.fillStyle = '#a7c4d6'
+    ctx.fillText('known map', padL + 108, height - 6)
+  }
 }
 
 function niceCeil(v: number): number {

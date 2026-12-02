@@ -52,7 +52,7 @@ export class CampusScene {
       this.scene.add(new THREE.Line(geo, mat))
     }
     for (const building of campus.buildings) {
-      const height = building.area > 2500 ? 16 : building.area > 800 ? 12 : building.area > 200 ? 7 : 4
+      const height = building.heightM > 0 ? building.heightM : 10
       this.addShape(building.pts, height, building.area > 800 ? '#e7d7b6' : '#cbb892')
     }
     const routePts = campus.route.map((p) => new THREE.Vector3(p.x, 0.25, p.y))
