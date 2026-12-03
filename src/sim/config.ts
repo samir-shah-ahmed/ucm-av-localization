@@ -56,6 +56,13 @@ export interface SimConfig {
    * The demo turns this on; tests that check map-fixed fusion leave it off.
    */
   slam: boolean
+  /** Forward D435-class depth camera. Off leaves the existing fusion tests unchanged. */
+  realsense: {
+    enabled: boolean
+    /** Use the camera gyro as the yaw-rate input. */
+    imu: boolean
+    noiseK: number
+  }
 }
 
 export function defaultConfig(): SimConfig {
@@ -105,6 +112,11 @@ export function defaultConfig(): SimConfig {
       sigmaW: 0.018,
     },
     slam: false,
+    realsense: {
+      enabled: false,
+      imu: false,
+      noiseK: 0.0015,
+    },
   }
 }
 
@@ -118,11 +130,14 @@ export function applyPreset(base: SimConfig, preset: PresetName): SimConfig {
     cfg.lidar.enabled = false
     cfg.imu.enabled = false
     cfg.wheel.enabled = false
+    cfg.realsense.enabled = false
+    cfg.realsense.imu = false
   }
   if (preset === 'all') {
     const fresh = defaultConfig()
     fresh.temperatureC = base.temperatureC
     fresh.slam = base.slam
+    fresh.realsense = { ...base.realsense }
     return fresh
   }
   if (preset === 'dead') {

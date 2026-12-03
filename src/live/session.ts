@@ -7,6 +7,7 @@ import { OffsetFilter, type NtpSample } from './clock.ts'
 import { detectDelayedChirp, listChirpPeaks, synthesizeChirp, vehicleChirp, type ChirpSpec, type Detection } from './chirp.ts'
 import { innovationGate, pickFirstArrival, predictedRange } from '../sensors/mitigate.ts'
 import { decodeWav, downloadBlob, encodeWav, type WavMeta } from './wav.ts'
+import { parseRealSenseMessage, type RealSenseFrame } from './realsense.ts'
 
 export type DeviceRole = 'vehicle' | 'station'
 
@@ -46,6 +47,7 @@ export interface LiveSnapshot {
   ranging: boolean
   mitigation: boolean
   place: { x: number; y: number } | null
+  realsense: RealSenseFrame | null
 }
 
 type MotionEventLike = { requestPermission?: () => Promise<string> }
@@ -96,6 +98,7 @@ export class LiveSession {
       ranging: false,
       mitigation: true,
       place: null,
+      realsense: null,
     }
     this.onMotion = (ev) => {
       const rate = ev.rotationRate?.alpha
@@ -344,6 +347,14 @@ export class LiveSession {
 
   private onMessage(raw: string): void {
     const msg = JSON.parse(raw) as Record<string, unknown>
+    if (msg.t === 'realsense') {
+      const frame = parseRealSenseMessage(msg)
+      if (frame) {
+        this.snapshot = { ...this.snapshot, realsense: frame }
+        this.publish()
+      }
+      return
+    }
     if (msg.t === 'welcome') {
       this.snapshot = {
         ...this.snapshot,

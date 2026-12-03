@@ -3,6 +3,8 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import type { Campus } from '../world/campus.ts'
 import type { Vec2 } from '../world/geom.ts'
 import type { LandmarkDraw, RadarBlip, SimRay } from '../sim/simulator.ts'
+import { frustumCorners } from '../sensors/depth.ts'
+import { bodyToWorld } from '../live/realsense.ts'
 import {
   acousticRole,
   buildingHeightAt,
@@ -30,6 +32,8 @@ export interface SenseFrame {
   showLidar: boolean
   showRadar: boolean
   showAcoustic: boolean
+  showDepth: boolean
+  depth: { x: number; y: number; z: number }[]
 }
 
 const MAX_LIDAR = 5000
@@ -52,6 +56,10 @@ export class CampusScene {
   private readonly lidarPoints: THREE.Points
   private readonly lidarPos: Float32Array
   private readonly lidarCol: Float32Array
+  private readonly depthPoints: THREE.Points
+  private readonly depthPos: Float32Array
+  private readonly depthCol: Float32Array
+  private readonly frustum: THREE.LineSegments
   private readonly tubes: THREE.Mesh[]
   private readonly tubeGeo: THREE.CylinderGeometry
   private readonly directMat: THREE.MeshStandardMaterial
@@ -107,6 +115,25 @@ export class CampusScene {
     )
     this.lidarPoints.frustumCulled = false
     this.scene.add(this.lidarPoints)
+
+    this.depthPos = new Float32Array(800 * 3)
+    this.depthCol = new Float32Array(800 * 3)
+    const depthGeo = new THREE.BufferGeometry()
+    depthGeo.setAttribute('position', new THREE.BufferAttribute(this.depthPos, 3))
+    depthGeo.setAttribute('color', new THREE.BufferAttribute(this.depthCol, 3))
+    depthGeo.setDrawRange(0, 0)
+    this.depthPoints = new THREE.Points(
+      depthGeo,
+      new THREE.PointsMaterial({ size: 0.28, vertexColors: true, sizeAttenuation: true }),
+    )
+    this.depthPoints.frustumCulled = false
+    this.scene.add(this.depthPoints)
+    const frustumGeo = new THREE.BufferGeometry()
+    frustumGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(16 * 3), 3))
+    frustumGeo.setDrawRange(0, 0)
+    this.frustum = new THREE.LineSegments(frustumGeo, new THREE.LineBasicMaterial({ color: '#9fd0ff' }))
+    this.frustum.frustumCulled = false
+    this.scene.add(this.frustum)
 
     this.tubeGeo = new THREE.CylinderGeometry(0.07, 0.07, 1, 5)
     this.directMat = new THREE.MeshStandardMaterial({ color: '#7ec8e8', emissive: '#1a4a5a', roughness: 0.45 })
@@ -214,6 +241,7 @@ export class CampusScene {
     }
 
     this.syncLidar(frame, campus)
+    this.syncDepth(frame)
     this.syncAcoustic(frame)
     this.syncRadar(frame)
     this.syncLandmarks(frame)
@@ -268,6 +296,61 @@ export class CampusScene {
     geo.attributes.position!.needsUpdate = true
     geo.attributes.color!.needsUpdate = true
     this.lidarPoints.visible = n > 0
+  }
+
+  private syncDepth(frame: SenseFrame): void {
+    const pose = frame.truth
+    const points = frame.showDepth ? frame.depth : []
+    const n = Math.min(points.length, 800)
+    for (let i = 0; i < n; i++) {
+      const point = points[i]!
+      this.depthPos[i * 3] = point.x
+      this.depthPos[i * 3 + 1] = point.z
+      this.depthPos[i * 3 + 2] = point.y
+      const t = Math.min(1, Math.hypot(point.x - (pose?.x ?? point.x), point.y - (pose?.y ?? point.y)) / 10)
+      this.depthCol[i * 3] = 0.55 + 0.4 * t
+      this.depthCol[i * 3 + 1] = 0.75 - 0.35 * t
+      this.depthCol[i * 3 + 2] = 1
+    }
+    const geo = this.depthPoints.geometry
+    geo.setDrawRange(0, n)
+    geo.attributes.position!.needsUpdate = true
+    geo.attributes.color!.needsUpdate = true
+    this.depthPoints.visible = n > 0
+    const attr = this.frustum.geometry.attributes.position as THREE.BufferAttribute
+    const array = attr.array as Float32Array
+    if (!frame.showDepth || !pose) {
+      this.frustum.geometry.setDrawRange(0, 0)
+      this.frustum.visible = false
+      return
+    }
+    const origin = bodyToWorld(pose, { bx: 0, by: 0, bz: 0 })
+    const corners = frustumCorners().map((corner) => {
+      const world = bodyToWorld(pose, corner)
+      world.z = Math.max(0.08, world.z)
+      return world
+    })
+    const segments: { x: number; y: number; z: number }[][] = [
+      [origin, corners[0]!],
+      [origin, corners[1]!],
+      [origin, corners[2]!],
+      [origin, corners[3]!],
+      [corners[0]!, corners[1]!],
+      [corners[1]!, corners[3]!],
+      [corners[3]!, corners[2]!],
+      [corners[2]!, corners[0]!],
+    ]
+    segments.forEach((segment, index) => {
+      array[index * 6] = segment[0]!.x
+      array[index * 6 + 1] = segment[0]!.z
+      array[index * 6 + 2] = segment[0]!.y
+      array[index * 6 + 3] = segment[1]!.x
+      array[index * 6 + 4] = segment[1]!.z
+      array[index * 6 + 5] = segment[1]!.y
+    })
+    this.frustum.geometry.setDrawRange(0, 16)
+    attr.needsUpdate = true
+    this.frustum.visible = true
   }
 
   private syncAcoustic(frame: SenseFrame): void {

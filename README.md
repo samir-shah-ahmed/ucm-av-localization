@@ -98,7 +98,36 @@ The cart starts beside Kolligian Library and follows a loop of about 3.6 km on r
 - Drag a station, add one, or switch a sensor off. The heatmap and the error trace show what that sensor was contributing.
 - **Dead reckoning** keeps the IMU and the wheels and turns the rest off, so the ellipse grows.
 - **W / S** and **A / D** (or the arrow keys) switch to manual driving.
-- **3D** keeps this map and switches to a sensing view. Buildings use the OSM height or `building:levels` already in the snapshot (10 m if a footprint has neither, 8 m for dorms). Roads and paths are ribbons on the ground. **Chase** follows the cart, **Orbit** is a free camera, and **Top** looks down. The solid cart is truth. The translucent cart is the filter, with a 3D covariance ellipsoid, and each station or discovered source has its own ellipsoid. Lidar is a facade point cloud colored by range. Radar returns are cones whose length is the range rate. Cyan tubes are direct acoustic paths, purple tubes are echoes the filter kept, and magenta tubes are echoes it rejected. The HUD repeats the current errors and can turn lidar, radar, or acoustics off.
+- **3D** keeps this map and switches to a sensing view. Buildings use the OSM height or `building:levels` already in the snapshot (10 m if a footprint has neither, 8 m for dorms). Roads and paths are ribbons on the ground. **Chase** follows the cart, **Orbit** is a free camera, and **Top** looks down. The solid cart is truth. The translucent cart is the filter, with a 3D covariance ellipsoid, and each station or discovered source has its own ellipsoid. Lidar is a facade point cloud colored by range. Radar returns are cones whose length is the range rate. Cyan tubes are direct acoustic paths, purple tubes are echoes the filter kept, and magenta tubes are echoes it rejected. The HUD repeats the current errors and can turn lidar, radar, acoustics, or depth fusion off. A D435-class depth camera adds a pale-blue frustum, a depth cloud, and a small depth image.
+
+## RealSense
+
+The simulated camera looks forward (about 87° by 58°, 0.3 m to 10 m). Depth noise grows with range squared, `sigma = 0.0015 z²`. While **Depth fusion** is on, the scan does three things. Point-to-plane matches against the extruded facades update the cart pose. A facade between the cart and a station marks that acoustic path NLOS, so mitigation can drop the echo. **RealSense gyro** replaces the cart gyro as the yaw-rate input. A second SLAM filter gets every update except the depth matches. The HUD reports cart RMSE and landmark error with and without that depth.
+
+The source menu chooses where the cloud comes from.
+
+- **simulated** is the facade scan above.
+- **live** and **bag replay** are frames from `tools/realsense_bridge.py` on the WebSocket. The cloud is drawn on the cart. It is not fused, because a recording is not this campus.
+- **upload** reads an ASCII `.ply` or a JSON `{ "points": [[x, y, z], ...] }` in the browser. Full `.bag` files stay in the Python bridge; the RealSense SDK owns that format.
+
+### Windows
+
+Install [Python 3](https://www.python.org/downloads/windows/) and the Intel RealSense SDK, then:
+
+```powershell
+py -3 -m pip install pyrealsense2
+py -3 tools/realsense_bridge.py --live --ws ws://127.0.0.1:8091/signal
+```
+
+Record a bag in **Intel RealSense Viewer** (record, then stop, and save the `.bag`). Replay it with:
+
+```powershell
+py -3 tools/realsense_bridge.py --bag C:\captures\cart.bag --ws ws://127.0.0.1:8091/signal
+```
+
+Leave `npm run dev` running first. The bridge dials the same port as the page. If Windows Firewall asks, allow Python on private networks for that socket. The page is already allowed on 8091 and 8443 for the phone. Choose **live** or **bag replay** in the HUD. A D435i or D455 gyro is forwarded when the stream has one; a D435 without an IMU still sends depth.
+
+`py -3 tools/realsense_bridge.py --fake` prints one synthetic frame and does not open a camera. That is what the unit test runs.
 
 Presets, noise sliders, and the air-temperature control (it sets the speed of sound) are in the side panel. Reset redraws the per-station clock errors.
 
@@ -137,7 +166,7 @@ Take a phone and the laptop. Measure the spacing with a tape and write it down.
 npm test
 ```
 
-The suite covers the filter (analytic Jacobians against finite differences, a three-station fix, outlier rejection, clock-bias estimation), EKF-SLAM (a synthetic loop where a roughly placed station converges, cart NEES, cross-covariance, delayed source initialization, and a short campus drive), chirp detection, the two-way range formula, NTP, road-face tracing, the local meter projection, the OSM campus (named buildings, stations outside footprints, occlusion, fused error falling), and a real WebSocket loopback between two clients.
+The suite covers the filter (analytic Jacobians against finite differences, a three-station fix, outlier rejection, clock-bias estimation), EKF-SLAM (a synthetic loop where a roughly placed station converges, cart NEES, cross-covariance, delayed source initialization, and a short campus drive), the RealSense depth model (range-squared noise, a facade scan, NLOS blocking, a point-to-plane pose update, and the bridge's fake frame), chirp detection, the two-way range formula, NTP, road-face tracing, the local meter projection, the OSM campus (named buildings, stations outside footprints, occlusion, fused error falling), and a real WebSocket loopback between two clients.
 
 ## Limitations
 

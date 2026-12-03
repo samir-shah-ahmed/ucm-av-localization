@@ -10,6 +10,7 @@ import { drawMap, renderHeat, type MapLayers } from './viz/drawMap.ts'
 import { drawPlot } from './viz/drawPlot.ts'
 import { fitCamera, screenToWorld, type Camera } from './viz/project.ts'
 import { CampusScene, type CameraMode } from './viz/scene3d.ts'
+import { bodyToWorld, cameraToBody, parsePointCloud, type CameraPoint } from './live/realsense.ts'
 
 type Mode = 'sim' | 'live'
 type Tool = 'pan' | 'add' | 'init' | 'place'
@@ -43,6 +44,11 @@ export default function App() {
   const [view, setView] = useState<'2d' | '3d'>('2d')
   const [camMode, setCamMode] = useState<CameraMode>('chase')
   const camModeRef = useRef<CameraMode>('chase')
+  const [depthSource, setDepthSource] = useState<'sim' | 'live' | 'bag' | 'upload'>('sim')
+  const depthSourceRef = useRef(depthSource)
+  const uploadRef = useRef<CameraPoint[] | null>(null)
+  const depthCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  depthSourceRef.current = depthSource
   const sceneRef = useRef<CampusScene | null>(null)
   camModeRef.current = camMode
   const [tool, setTool] = useState<Tool>('pan')
@@ -180,6 +186,8 @@ export default function App() {
           showLidar: sim.config.lidar.enabled,
           showRadar: sim.config.radar.enabled,
           showAcoustic: sim.config.acoustic.enabled || sim.config.acoustic.vehicleAoa,
+          showDepth: sim.config.realsense.enabled || depthSourceRef.current !== 'sim',
+          depth: depthForScene(sim.truth, sim.depthCloud, sim.config.realsense.enabled, depthSourceRef.current, liveRef.current?.snapshot.realsense ?? null, uploadRef.current),
         },
         campus,
       )
@@ -257,6 +265,8 @@ export default function App() {
         drawPlot(ctx, rect.width, rect.height, sim.history)
       }
     }
+    const depthCanvas = depthCanvasRef.current
+    if (depthCanvas && sim.depthImage && depthSourceRef.current === 'sim') paintDepth(depthCanvas, sim.depthImage)
   }
 
   const drag = useRef<string | null>(null)
@@ -512,7 +522,57 @@ export default function App() {
               <span><i className="swatch" style={{ background: '#ff4dff' }} />echo rejected</span>
               <span><i className="swatch" style={{ background: '#b6d36a' }} />lidar</span>
               <span><i className="swatch" style={{ background: '#ff8a3a' }} />radar</span>
+              <span><i className="swatch" style={{ background: '#9fd0ff' }} />depth</span>
             </p>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={config.realsense.enabled}
+                onChange={(event) => {
+                  const next = { ...config, realsense: { ...config.realsense, enabled: event.target.checked } }
+                  setConfig(next)
+                  sim.config = next
+                  sim.reset(false)
+                }}
+              />
+              Depth fusion
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={config.realsense.imu}
+                onChange={(event) => patchSensor({ realsense: { ...config.realsense, imu: event.target.checked } })}
+              />
+              RealSense gyro
+            </label>
+            <DepthReadout sim={sim} />
+            <label className="slider">
+              RealSense source
+              <select value={depthSource} onChange={(event) => setDepthSource(event.target.value as typeof depthSource)}>
+                <option value="sim">simulated</option>
+                <option value="live">live</option>
+                <option value="bag">bag replay</option>
+                <option value="upload">upload</option>
+              </select>
+            </label>
+            <label className="note">
+              PLY or JSON cloud
+              <input
+                type="file"
+                accept=".ply,.json,.txt"
+                onChange={(event) => {
+                  const file = event.target.files?.[0]
+                  if (!file) return
+                  void file.text().then((text) => {
+                    const points = parsePointCloud(text)
+                    if (!points) return
+                    uploadRef.current = points
+                    setDepthSource('upload')
+                  })
+                }}
+              />
+            </label>
+            <canvas className="depth" ref={depthCanvasRef} width={28} height={18} />
           </div>
         )}
       </div>
@@ -958,9 +1018,54 @@ function Slider({
   )
 }
 
+function DepthReadout({ sim }: { sim: Simulator }) {
+  const report = sim.depthReport()
+  if (!report) return <p>Depth fusion is off. The second filter is not running.</p>
+  return (
+    <p>
+      With depth <strong>{report.withCart.toFixed(2)} m</strong> cart, <strong>{report.withLandmark.toFixed(2)} m</strong> landmarks.
+      Without <strong>{report.withoutCart.toFixed(2)} m</strong> cart, <strong>{report.withoutLandmark.toFixed(2)} m</strong> landmarks.
+    </p>
+  )
+}
+
+function depthForScene(
+  pose: { x: number; y: number; theta: number },
+  simulated: { x: number; y: number; z: number }[],
+  fusionOn: boolean,
+  source: 'sim' | 'live' | 'bag' | 'upload',
+  frame: { source: string; points: CameraPoint[] } | null,
+  upload: CameraPoint[] | null,
+): { x: number; y: number; z: number }[] {
+  if (source === 'sim') return fusionOn ? simulated : []
+  const points = source === 'upload' ? upload : frame && frame.source === source ? frame.points : frame && source === 'live' && frame.source === 'fake' ? frame.points : null
+  if (!points) return []
+  return points.map((point) => bodyToWorld(pose, cameraToBody(point)))
+}
+
+function paintDepth(canvas: HTMLCanvasElement, image: { cols: number; rows: number; ranges: number[] }): void {
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  if (canvas.width !== image.cols || canvas.height !== image.rows) {
+    canvas.width = image.cols
+    canvas.height = image.rows
+  }
+  const pixels = ctx.createImageData(image.cols, image.rows)
+  for (let i = 0; i < image.ranges.length; i++) {
+    const range = image.ranges[i] ?? 0
+    const shade = range <= 0 ? 8 : Math.round(40 + 200 * (1 - Math.min(1, range / 10)))
+    pixels.data[i * 4] = shade
+    pixels.data[i * 4 + 1] = Math.round(shade * 0.85)
+    pixels.data[i * 4 + 2] = 255
+    pixels.data[i * 4 + 3] = 255
+  }
+  ctx.putImageData(pixels, 0, 0)
+}
+
 function demoConfig(): SimConfig {
   const cfg = defaultConfig()
   cfg.slam = true
+  cfg.realsense.enabled = true
   return cfg
 }
 

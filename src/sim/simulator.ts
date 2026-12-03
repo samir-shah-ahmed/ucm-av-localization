@@ -15,6 +15,7 @@ import {
   returnsBlockPath,
 } from '../sensors/mitigate.ts'
 import { traceAcoustic, wallsFromRings, type AcousticPath, type Wall } from '../sensors/rays.ts'
+import { facadeBlocks, observationFromPoint, planeObservation, scanDepth, type Facade } from '../sensors/depth.ts'
 import { pointAlong, pointInPoly, projectPolyline, raycast, type Vec2 } from '../world/geom.ts'
 import { see, type Building, type Campus, type Landmark, type Station } from '../world/campus.ts'
 import { defaultConfig, type DriveMode, type SimConfig } from './config.ts'
@@ -62,6 +63,11 @@ export interface Sample {
   /** Known-map filter error, kept so SLAM can be compared with map-fixed localization. */
   mapErr: number
   slam: boolean
+  /** Cart error of the filter that receives depth updates. */
+  withDepthErr: number
+  withoutDepthErr: number
+  withDepthLandmark: number
+  withoutDepthLandmark: number
 }
 
 export interface LandmarkDraw {
@@ -119,7 +125,11 @@ export class Simulator {
   /** Outlier calls for the mitigated acoustic path. An outlier is a non-LOS arrival. */
   acousticScore = { tp: 0, fp: 0, tn: 0, fn: 0 }
   slam: SlamFilter | null = null
+  /** Same SLAM filter with every update except depth, for the with/without panel. */
+  slamPlain: SlamFilter | null = null
   sources: { id: string; name: string; x: number; y: number }[] = []
+  depthCloud: { x: number; y: number; z: number }[] = []
+  depthImage: { cols: number; rows: number; ranges: number[] } | null = null
   private mit!: Ekf
   private bare!: Ekf
   private readonly walls: Wall[]
@@ -180,7 +190,10 @@ export class Simulator {
     this.bare = new Ekf(x0, p0)
     this.ekf = this.config.acoustic.mitigation ? this.mit : this.bare
     this.slam = null
+    this.slamPlain = null
     this.sources = []
+    this.depthCloud = []
+    this.depthImage = null
     if (gps) this.initSlam(x0)
     this.t = 0
     this.history = []
@@ -212,6 +225,7 @@ export class Simulator {
     this.senseAcoustic()
     this.senseRadar()
     this.senseLidar()
+    this.senseDepth()
     this.record()
     this.t += dt
   }
@@ -231,17 +245,19 @@ export class Simulator {
     const added = this.stations[this.stations.length - 1]!
     if (this.slam) {
       const ang = this.stations.length
-      this.slam.addLandmark({
+      const landmark = {
         id: added.id,
         name: added.name,
-        kind: 'station',
+        kind: 'station' as const,
         x: x + 3 * Math.cos(ang),
         y: y + 3 * Math.sin(ang),
         std: 3.5,
         surveyed: false,
         truthX: x,
         truthY: y,
-      })
+      }
+      this.slam.addLandmark(landmark)
+      this.slamPlain?.addLandmark(landmark)
     }
   }
 
@@ -332,10 +348,12 @@ export class Simulator {
   }
 
   private predict(dt: number, prevV: number): void {
-    const { imu, wheel } = this.config
-    const yawNoise = imu.enabled ? imu.sigmaGyro : wheel.enabled ? wheel.sigmaW : 0.2
+    const { imu, wheel, realsense } = this.config
+    const useDepthGyro = realsense.enabled && realsense.imu
+    const yawNoise = useDepthGyro ? 0.002 : imu.enabled ? imu.sigmaGyro : wheel.enabled ? wheel.sigmaW : 0.2
     let yaw = 0
-    if (imu.enabled) yaw = this.truth.omega + this.trueBias + randn(this.rng) * imu.sigmaGyro
+    if (useDepthGyro) yaw = this.truth.omega + randn(this.rng) * 0.002
+    else if (imu.enabled) yaw = this.truth.omega + this.trueBias + randn(this.rng) * imu.sigmaGyro
     else if (wheel.enabled) yaw = this.truth.omega + randn(this.rng) * wheel.sigmaW
     const wheelSpeed = wheel.enabled ? this.truth.v + randn(this.rng) * wheel.sigmaV : undefined
     const accel =
@@ -348,12 +366,12 @@ export class Simulator {
       sigmaSpeed: wheel.enabled ? wheel.sigmaV : imu.enabled ? 0.2 : 0.7,
       sigmaYaw: yawNoise,
       sigmaAccel: !wheel.enabled && imu.enabled ? imu.sigmaAccel : 0,
-      sigmaBiasWalk: imu.enabled ? imu.biasWalk : 0.0004,
+      sigmaBiasWalk: useDepthGyro || imu.enabled ? imu.biasWalk : 0.0004,
       sigmaClockWalk: 0.015,
     }
     this.mit.predict(input)
     this.bare.predict(input)
-    this.slam?.predict(input)
+    this.eachSlam((slam) => slam.predict(input))
     this.ekf = this.config.acoustic.mitigation ? this.mit : this.bare
   }
 
@@ -399,7 +417,7 @@ export class Simulator {
         const bare = chooseBare(arrivals)
         const prior = predictedRange(this.mit.x[X]!, this.mit.x[Y]!, s.x, s.y, this.mit.positionCov().xx, this.mit.positionCov().xy, this.mit.positionCov().yy)
         const hasDirect = paths.some((path) => path.kind === 'direct')
-        const blocked = !hasDirect && returnsBlockPath(this.truth, s, this.lidarPoints)
+        const blocked = !hasDirect && (returnsBlockPath(this.truth, s, this.lidarPoints) || this.depthBlocks(s))
         const mit = chooseMitigated({ arrivals, predicted: prior.range + this.mit.x[CB]!, variance: prior.variance, blockedByReturns: blocked })
         bareRange = bare.range ?? r + s.biasM
         mitRange = mit.rejected ? null : mit.range
@@ -413,9 +431,10 @@ export class Simulator {
         else this.acousticScore.tn++
         if (this.slam && cfg.mitigation && cfg.enabled) {
           const spec = paths.find((path) => path.kind === 'specular' && path.order === 1 && path.wall)
-          if (spec?.wall) {
+          const wall = spec?.wall
+          if (wall) {
             const zImg = spec.length + s.biasM + randn(this.rng) * 0.45
-            this.slam.updateImageRange(s.id, spec.wall.a, spec.wall.b, zImg, 0.45 ** 2)
+            this.eachSlam((slam) => slam.updateImageRange(s.id, wall.a, wall.b, zImg, 0.45 ** 2))
           }
         }
       } else {
@@ -489,7 +508,7 @@ export class Simulator {
             const info = filter.update(z, pred.h, pred.H, noiseB ** 2, { angle: true })
             if (filter === this.ekf) this.count(info.accepted)
           }
-          if (this.slam?.landmark(choice.s.id)) this.slam.updateBearingTo(choice.s.id, z, noiseB ** 2)
+          if (this.slam?.landmark(choice.s.id)) this.eachSlam((slam) => slam.updateBearingTo(choice.s.id, z, noiseB ** 2))
         }
         if (cfg.stationAoa) {
           const z = wrapPi(Math.atan2(this.truth.y - choice.s.y, this.truth.x - choice.s.x) - choice.s.heading + randn(this.rng) * noiseB)
@@ -498,7 +517,7 @@ export class Simulator {
             const info = filter.update(z, pred.h, pred.H, noiseB ** 2, { angle: true })
             if (filter === this.ekf) this.count(info.accepted)
           }
-          if (this.slam?.landmark(choice.s.id)) this.slam.updateStationBearing(choice.s.id, z, choice.s.heading, noiseB ** 2)
+          if (this.slam?.landmark(choice.s.id)) this.eachSlam((slam) => slam.updateStationBearing(choice.s.id, z, choice.s.heading, noiseB ** 2))
         }
       }
     }
@@ -507,22 +526,26 @@ export class Simulator {
   }
 
   private initSlam(x0: number[]): void {
-    this.slam = new SlamFilter(x0, [2.25, 2.25, 0.02, 0.4, 0.002, 4])
+    const prior = [2.25, 2.25, 0.02, 0.4, 0.002, 4]
+    this.slam = new SlamFilter(x0, prior)
+    this.slamPlain = this.config.realsense.enabled ? new SlamFilter(x0.slice(), prior) : null
     this.stations.forEach((station, i) => {
       const surveyed = i < 2
       const ang = i * 2.399
       const off = surveyed ? 0.2 : 4.2
-      this.slam!.addLandmark({
+      const landmark = {
         id: station.id,
         name: station.name,
-        kind: 'station',
+        kind: 'station' as const,
         x: station.x + Math.cos(ang) * off,
         y: station.y + Math.sin(ang) * off,
         std: surveyed ? 0.25 : 3.5,
         surveyed,
         truthX: station.x,
         truthY: station.y,
-      })
+      }
+      this.slam!.addLandmark(landmark)
+      this.slamPlain?.addLandmark(landmark)
     })
     this.sources = this.placeSources()
   }
@@ -572,7 +595,11 @@ export class Simulator {
       const mark = slam.landmark(choice.s.id)!
       const pred = Math.hypot(pose.x - slam.x[mark.index]!, pose.y - slam.x[mark.index + 1]!) + pose.clockBias
       const base = acousticRangeStd(Math.max(z, 1), noise) ** 2
-      slam.updateRangeTo(choice.s.id, z, robust ? huberVariance(base, z - pred) : base)
+      const variance = robust ? huberVariance(base, z - pred) : base
+      this.eachSlam((filter) => {
+        if (!filter.landmark(choice.s.id)) return
+        filter.updateRangeTo(choice.s.id, z, variance)
+      })
     }
   }
 
@@ -585,7 +612,7 @@ export class Simulator {
       if (!see(this.campus.buildings, this.truth, src)) continue
       const bearing = wrapPi(Math.atan2(src.y - this.truth.y, src.x - this.truth.x) - this.truth.theta + randn(this.rng) * 0.03)
       const range = dist + randn(this.rng) * 0.6
-      slam.hearSource({
+      const heard = {
         id: src.id,
         name: src.name,
         bearing,
@@ -594,7 +621,8 @@ export class Simulator {
         rangeVar: 0.6 ** 2,
         truthX: src.x,
         truthY: src.y,
-      })
+      }
+      this.eachSlam((filter) => filter.hearSource(heard))
       this.rays.push({
         x0: this.truth.x,
         y0: this.truth.y,
@@ -689,18 +717,18 @@ export class Simulator {
           if (filter === this.ekf) this.count(infoD.accepted)
         }
       }
-      if (this.slam) {
-        const pose = this.slam.pose()
+      this.eachSlam((slam) => {
+        const pose = slam.pose()
         const predR = rangeMeas(pose.x, pose.y, h.m.x, h.m.y, 0)
         predR.H[CB] = 0
-        this.slam.updateVehicle(zR, predR.h, predR.H, cfg.sigmaRange ** 2)
+        slam.updateVehicle(zR, predR.h, predR.H, cfg.sigmaRange ** 2)
         const predB = bodyBearing(pose.x, pose.y, pose.theta, h.m.x, h.m.y)
-        this.slam.updateVehicle(zB, predB.h, predB.H, cfg.sigmaBearing ** 2, { angle: true })
+        slam.updateVehicle(zB, predB.h, predB.H, cfg.sigmaBearing ** 2, { angle: true })
         if (cfg.doppler) {
           const predD = dopplerMeas(pose.x, pose.y, pose.theta, pose.v, h.m.x, h.m.y)
-          this.slam.updateVehicle(zD, predD.h, predD.H, cfg.sigmaDoppler ** 2)
+          slam.updateVehicle(zD, predD.h, predD.H, cfg.sigmaDoppler ** 2)
         }
-      }
+      })
       this.rays.push({
         x0: this.truth.x,
         y0: this.truth.y,
@@ -758,14 +786,14 @@ export class Simulator {
           this.count(infoB.accepted)
         }
       }
-      if (this.slam) {
-        const pose = this.slam.pose()
+      this.eachSlam((slam) => {
+        const pose = slam.pose()
         const predR = rangeMeas(pose.x, pose.y, corner.x, corner.y, 0)
         predR.H[CB] = 0
-        this.slam.updateVehicle(zR, predR.h, predR.H, cfg.sigmaRange ** 2)
+        slam.updateVehicle(zR, predR.h, predR.H, cfg.sigmaRange ** 2)
         const predB = bodyBearing(pose.x, pose.y, pose.theta, corner.x, corner.y)
-        this.slam.updateVehicle(zB, predB.h, predB.H, cfg.sigmaBearing ** 2, { angle: true })
-      }
+        slam.updateVehicle(zB, predB.h, predB.H, cfg.sigmaBearing ** 2, { angle: true })
+      })
       used++
     }
     if (points.length > 0) {
@@ -773,6 +801,71 @@ export class Simulator {
       const b = points[Math.floor(points.length / 2)]!
       this.rays.push({ x0: this.truth.x, y0: this.truth.y, x1: a.x, y1: a.y, kind: 'lidar', accepted: true })
       this.rays.push({ x0: this.truth.x, y0: this.truth.y, x1: b.x, y1: b.y, kind: 'lidar', accepted: true })
+    }
+  }
+
+  private senseDepth(): void {
+    this.depthCloud = []
+    this.depthImage = null
+    const cfg = this.config.realsense
+    if (!cfg.enabled) return
+    const facades = this.facades()
+    const image = scanDepth({
+      origin: this.truth,
+      theta: this.truth.theta,
+      facades,
+      noiseK: cfg.noiseK,
+      noise: (range) => randn(this.rng) * Math.max(0.004, cfg.noiseK * range * range),
+    })
+    this.depthImage = { cols: image.cols, rows: image.rows, ranges: image.ranges }
+    this.depthCloud = image.points.map((point) => ({ x: point.x, y: point.y, z: point.z }))
+    const stride = Math.max(1, Math.floor(image.points.length / 8))
+    for (let i = 0; i < image.points.length; i += stride) {
+      const obs = observationFromPoint(image.points[i]!, cfg.noiseK)
+      this.applyDepth(obs)
+    }
+  }
+
+  private applyDepth(obs: ReturnType<typeof observationFromPoint>): void {
+    for (const filter of [this.mit, this.bare]) {
+      const pose = filter.pose()
+      const pred = planeObservation(pose, obs)
+      filter.update(0, pred.h, pred.H, obs.variance, { gate: 6.63 })
+    }
+    if (!this.slam) return
+    const pose = this.slam.pose()
+    const pred = planeObservation(pose, obs)
+    this.slam.updateVehicle(0, pred.h, pred.H, obs.variance, { gate: 6.63 })
+  }
+
+  private depthBlocks(station: { x: number; y: number }): boolean {
+    if (!this.config.realsense.enabled) return false
+    return facadeBlocks(this.truth, this.truth.theta, station, this.facades())
+  }
+
+  private facades(): Facade[] {
+    return this.campus.buildings.map((building) => ({
+      pts: building.pts,
+      heightM: building.heightM,
+      bbox: building.bbox,
+    }))
+  }
+
+  private eachSlam(fn: (slam: SlamFilter) => void): void {
+    if (this.slam) fn(this.slam)
+    if (this.slamPlain) fn(this.slamPlain)
+  }
+
+  depthReport(): { withCart: number; withoutCart: number; withLandmark: number; withoutLandmark: number } | null {
+    if (!this.config.realsense.enabled) return null
+    const rows = this.history.filter((row) => row.t > 0.5)
+    if (rows.length === 0) return { withCart: 0, withoutCart: 0, withLandmark: 0, withoutLandmark: 0 }
+    const rms = (pick: (row: Sample) => number) => Math.sqrt(rows.reduce((sum, row) => sum + pick(row) ** 2, 0) / rows.length)
+    return {
+      withCart: rms((row) => row.withDepthErr),
+      withoutCart: rms((row) => row.withoutDepthErr),
+      withLandmark: rms((row) => row.withDepthLandmark),
+      withoutLandmark: rms((row) => row.withoutDepthLandmark),
     }
   }
 
@@ -805,6 +898,12 @@ export class Simulator {
       landmarkErr: this.slam ? this.slam.observedLandmarkError() : 0,
       mapErr: Math.hypot(this.truth.x - mapPose.x, this.truth.y - mapPose.y),
       slam: this.slam !== null,
+      withDepthErr: Math.hypot(ex, ey),
+      withoutDepthErr: this.slamPlain
+        ? Math.hypot(this.truth.x - this.slamPlain.pose().x, this.truth.y - this.slamPlain.pose().y)
+        : Math.hypot(ex, ey),
+      withDepthLandmark: this.slam ? this.slam.observedLandmarkError() : 0,
+      withoutDepthLandmark: this.slamPlain ? this.slamPlain.observedLandmarkError() : this.slam ? this.slam.observedLandmarkError() : 0,
     })
     if (this.history.length > 4500) this.history.splice(0, this.history.length - 4500)
     this.trailTruth.push({ x: this.truth.x, y: this.truth.y })
