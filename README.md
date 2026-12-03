@@ -98,7 +98,7 @@ The cart starts beside Kolligian Library and follows a loop of about 3.6 km on r
 - Drag a station, add one, or switch a sensor off. The heatmap and the error trace show what that sensor was contributing.
 - **Dead reckoning** keeps the IMU and the wheels and turns the rest off, so the ellipse grows.
 - **W / S** and **A / D** (or the arrow keys) switch to manual driving.
-- **3D** extrudes the same footprints. Roof heights are not in the snapshot, so the extrusion is only a visual scale.
+- **3D** keeps this map and switches to a sensing view. Buildings use the OSM height or `building:levels` already in the snapshot (10 m if a footprint has neither, 8 m for dorms). Roads and paths are ribbons on the ground. **Chase** follows the cart, **Orbit** is a free camera, and **Top** looks down. The solid cart is truth. The translucent cart is the filter, with a 3D covariance ellipsoid, and each station or discovered source has its own ellipsoid. Lidar is a facade point cloud colored by range. Radar returns are cones whose length is the range rate. Cyan tubes are direct acoustic paths, purple tubes are echoes the filter kept, and magenta tubes are echoes it rejected. The HUD repeats the current errors and can turn lidar, radar, or acoustics off.
 
 Presets, noise sliders, and the air-temperature control (it sets the speed of sound) are in the side panel. Reset redraws the per-station clock errors.
 

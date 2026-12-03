@@ -9,7 +9,7 @@ import { pointInPoly } from './world/geom.ts'
 import { drawMap, renderHeat, type MapLayers } from './viz/drawMap.ts'
 import { drawPlot } from './viz/drawPlot.ts'
 import { fitCamera, screenToWorld, type Camera } from './viz/project.ts'
-import { CampusScene } from './viz/scene3d.ts'
+import { CampusScene, type CameraMode } from './viz/scene3d.ts'
 
 type Mode = 'sim' | 'live'
 type Tool = 'pan' | 'add' | 'init' | 'place'
@@ -41,6 +41,10 @@ export default function App() {
   const camRef = useRef<Camera | null>(null)
   const [mode, setMode] = useState<Mode>('sim')
   const [view, setView] = useState<'2d' | '3d'>('2d')
+  const [camMode, setCamMode] = useState<CameraMode>('chase')
+  const camModeRef = useRef<CameraMode>('chase')
+  const sceneRef = useRef<CampusScene | null>(null)
+  camModeRef.current = camMode
   const [tool, setTool] = useState<Tool>('pan')
   const [layers, setLayers] = useState<MapLayers>(LAYERS)
   const [speed, setSpeed] = useState(1)
@@ -149,6 +153,8 @@ export default function App() {
       console.error(err)
       return
     }
+    sceneRef.current = scene
+    scene.setCamera(camModeRef.current)
     const resize = () => {
       const rect = canvas.parentElement?.getBoundingClientRect()
       if (!rect) return
@@ -159,8 +165,24 @@ export default function App() {
     if (canvas.parentElement) obs.observe(canvas.parentElement)
     let frame = 0
     const follow = () => {
-      const pose = sim.ekf.pose()
-      scene.setPoses(sim.truth, { x: pose.x, y: pose.y, theta: pose.theta })
+      scene.setCamera(camModeRef.current)
+      const pose = sim.estimate()
+      scene.sync(
+        {
+          truth: sim.truth,
+          est: pose,
+          trails: { truth: sim.trailTruth, est: sim.trailEst },
+          lidar: sim.lidarPoints,
+          rays: sim.rays,
+          radar: sim.radarBlips,
+          landmarks: sim.landmarkViews(),
+          sources: sim.sources,
+          showLidar: sim.config.lidar.enabled,
+          showRadar: sim.config.radar.enabled,
+          showAcoustic: sim.config.acoustic.enabled || sim.config.acoustic.vehicleAoa,
+        },
+        campus,
+      )
       frame = requestAnimationFrame(follow)
     }
     frame = requestAnimationFrame(follow)
@@ -168,6 +190,7 @@ export default function App() {
       cancelAnimationFrame(frame)
       obs.disconnect()
       scene.dispose()
+      sceneRef.current = null
     }
   }, [view, campus, sim])
 
@@ -315,6 +338,12 @@ export default function App() {
     }
   }, [sim])
 
+  const patchSensor = (partial: Partial<SimConfig>) => {
+    const next = { ...config, ...partial }
+    setConfig(next)
+    sim.config = next
+  }
+
   const rmse = sim.rmse()
   const recent = sim.rmse(20)
   const latest = sim.history[sim.history.length - 1]
@@ -397,6 +426,14 @@ export default function App() {
       <div className="mapwrap">
         <div className="overlay">
           <button onClick={() => setView(view === '2d' ? '3d' : '2d')}>{view === '2d' ? '3D' : '2D'}</button>
+          {view === '3d' ? (
+            <>
+              <button className={camMode === 'chase' ? 'on' : ''} onClick={() => setCamMode('chase')}>Chase</button>
+              <button className={camMode === 'orbit' ? 'on' : ''} onClick={() => setCamMode('orbit')}>Orbit</button>
+              <button className={camMode === 'top' ? 'on' : ''} onClick={() => setCamMode('top')}>Top</button>
+            </>
+          ) : (
+            <>
           <button
             onClick={() => {
               const canvas = mapRef.current
@@ -409,7 +446,9 @@ export default function App() {
           </button>
           <button onClick={() => camRef.current && (camRef.current.ppm *= 1.25)}>＋</button>
           <button onClick={() => camRef.current && (camRef.current.ppm /= 1.25)}>－</button>
-          {mode === 'sim' && (
+            </>
+          )}
+          {mode === 'sim' && view === '2d' && (
             <>
               <button className={tool === 'pan' ? 'on' : ''} onClick={() => setTool('pan')}>Drag stations</button>
               <button className={tool === 'add' ? 'on' : ''} onClick={() => setTool('add')}>Add station</button>
@@ -433,6 +472,48 @@ export default function App() {
           />
         ) : (
           <canvas key="map3d" ref={view3dRef} />
+        )}
+        {view === '3d' && (
+          <div className="hud">
+            <p>
+              Cart <strong>{latest ? latest.posErr.toFixed(2) : '—'} m</strong>
+              {' · '}landmarks <strong>{latest ? latest.landmarkErr.toFixed(2) : '—'} m</strong>
+              {' · '}NEES <strong>{latest ? latest.nees.toFixed(2) : '—'}</strong>
+            </p>
+            <div className="row">
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={config.lidar.enabled}
+                  onChange={(event) => patchSensor({ lidar: { ...config.lidar, enabled: event.target.checked } })}
+                />
+                Lidar
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={config.radar.enabled}
+                  onChange={(event) => patchSensor({ radar: { ...config.radar, enabled: event.target.checked } })}
+                />
+                Radar
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={config.acoustic.enabled}
+                  onChange={(event) => patchSensor({ acoustic: { ...config.acoustic, enabled: event.target.checked } })}
+                />
+                Acoustic
+              </label>
+            </div>
+            <p className="legend">
+              <span><i className="swatch" style={{ background: '#7ec8e8' }} />direct</span>
+              <span><i className="swatch" style={{ background: '#b060c8' }} />echo kept</span>
+              <span><i className="swatch" style={{ background: '#ff4dff' }} />echo rejected</span>
+              <span><i className="swatch" style={{ background: '#b6d36a' }} />lidar</span>
+              <span><i className="swatch" style={{ background: '#ff8a3a' }} />radar</span>
+            </p>
+          </div>
         )}
       </div>
       <div className="plot">

@@ -35,6 +35,15 @@ export interface SimRay {
   points?: Vec2[]
 }
 
+export interface RadarBlip {
+  x: number
+  y: number
+  range: number
+  /** Range rate, m/s. Negative means the cart is closing on the return. */
+  radial: number
+  accepted: boolean
+}
+
 export interface Sample {
   t: number
   truthX: number
@@ -103,6 +112,7 @@ export class Simulator {
   trailTruth: Vec2[] = []
   trailEst: Vec2[] = []
   rays: SimRay[] = []
+  radarBlips: RadarBlip[] = []
   lidarPoints: Vec2[] = []
   accepted = 0
   rejected = 0
@@ -177,6 +187,7 @@ export class Simulator {
     this.trailTruth = []
     this.trailEst = []
     this.rays = []
+    this.radarBlips = []
     this.lidarPoints = []
     this.accepted = 0
     this.rejected = 0
@@ -197,6 +208,7 @@ export class Simulator {
     this.integrateTruth(dt)
     this.predict(dt, before)
     this.rays = []
+    this.radarBlips = []
     this.senseAcoustic()
     this.senseRadar()
     this.senseLidar()
@@ -583,6 +595,19 @@ export class Simulator {
         truthX: src.x,
         truthY: src.y,
       })
+      this.rays.push({
+        x0: this.truth.x,
+        y0: this.truth.y,
+        x1: src.x,
+        y1: src.y,
+        kind: 'acoustic',
+        accepted: true,
+        label: 'LOS',
+        points: [
+          { x: this.truth.x, y: this.truth.y },
+          { x: src.x, y: src.y },
+        ],
+      })
     }
   }
 
@@ -684,6 +709,7 @@ export class Simulator {
         kind: 'radar',
         accepted: radarOk,
       })
+      this.radarBlips.push({ x: h.m.x, y: h.m.y, range: h.r, radial: zD, accepted: radarOk })
     }
   }
 
